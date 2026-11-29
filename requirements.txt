@@ -14,5 +14,5 @@ tqdm==4.65.0
 lightgbm==4.6.0
 xgboost==3.0.4
 catboost==1.2.10
-sqlalchemy==2.0.43
-psycopg2-binary==2.9.6
+sqlalchemy
+psycopg2-binary
