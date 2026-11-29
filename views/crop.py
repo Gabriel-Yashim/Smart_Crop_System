@@ -1,24 +1,50 @@
 """Crop recommendation page (machine learning on soil and climate data)."""
 
+import re
+import warnings
+
 import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 import charts
+import db
 import knowledge as kb
 import ui
 
 
+def _version_notes(caught):
+    """(saved_version, installed_version) pairs from scikit-learn's version mismatch warnings."""
+    notes = []
+    for w in caught:
+        m = re.search(r"from version ([\w.]+) when using version ([\w.]+?)\.(?:\s|$)", str(w.message))
+        if m and m.groups() not in notes:
+            notes.append(m.groups())
+    return notes
+
+
 @st.cache_resource(show_spinner=False)
 def load_artifacts():
+    """Returns model, scaler, label encoder, features and any scikit-learn version mismatch notes."""
     base = ui.ARTIFACTS_DIR
-    model = joblib.load(base / "crop_model_Stacking Classifier.pkl")
-    scaler = joblib.load(base / "scaler.pkl")
-    le = joblib.load(base / "label_encoder.pkl")
-    features = joblib.load(base / "features.pkl")
-    return model, scaler, le, features
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = joblib.load(base / "crop_model_Stacking Classifier.pkl")
+        scaler = joblib.load(base / "scaler.pkl")
+        le = joblib.load(base / "label_encoder.pkl")
+        features = joblib.load(base / "features.pkl")
+    return model, scaler, le, features, _version_notes(caught)
 
+
+def version_hint(notes):
+    if not notes:
+        return ("Install the same scikit-learn version that was used to train the model, "
+                "or save the model again in this environment.")
+    saved, installed = notes[0]
+    return (f"The model files were saved with scikit-learn {saved}, but {installed} is installed. "
+            f"Install the matching version with `python3 -m pip install scikit-learn=={saved}`, or save the model "
+            "again in this environment.")
 
 def predict(model, scaler, le, values):
     """values: [N, P, K, temperature, humidity, ph, rainfall]. Same logic as the original app."""
@@ -83,8 +109,40 @@ def confidence_reading(res):
         text += f" It leads the runner-up, {runner[0].title()}, by {(conf - runner[1]) * 100:.1f} percentage points."
     return text, close
 
+def render_feedback(saved, crops):
+    """Optional: let the user say whether the recommendation was right, and pick the right crop if not."""
+    rid = saved.get("record_id")
+    if rid is None:
+        return
+    done_key = f"crop_fb_done_{rid}"
+    ui.section("Was this wrong?", "Optional. Your answer helps improve the model later.")
+    if st.session_state.get(done_key):
+        ui.card('<div class="as-card-label">Thank you</div><p>Your feedback was saved.</p>')
+        return
 
-def render_results(saved):
+    predicted = saved["res"]["name"]
+    choice = st.radio(
+        "Was the recommendation right?",
+        ["Skip", "Yes, it was right", "No, a different crop is better"],
+        horizontal=True, key=f"crop_fb_choice_{rid}",
+    )
+    correct = None
+    if choice.startswith("No"):
+        options = [c for c in crops if c != predicted]
+        correct = st.selectbox("Which crop is the right one?", options, format_func=lambda c: c.title(),
+                               key=f"crop_fb_crop_{rid}")
+    if st.button("Send feedback", key=f"crop_fb_send_{rid}"):
+        if choice == "Skip":
+            st.info("Choose an answer first, or carry on without giving feedback.")
+        else:
+            status = "confirmed" if choice.startswith("Yes") else "corrected"
+            if db.safe(db.save_crop_feedback, rid, status, correct):
+                st.session_state[done_key] = True
+                st.rerun()
+            else:
+                st.error("Your feedback could not be saved right now. Please try again later.")
+
+def render_results(saved, crops):
     res, values = saved["res"], saved["values"]
     ranked = res["ranked"]
     name, conf = res["name"], res["confidence"]
@@ -101,16 +159,13 @@ def render_results(saved):
             extra = '<p class="as-muted">Also worth considering:</p>' + ui.plain_chips([c.title() for c in close])
         ui.card(f'<div class="as-card-label">How sure is the model</div><p>{ui.esc(reading)}</p>{extra}')
     with b:
-        with st.container(border=True):
-            st.markdown('<div class="as-card-label">Top 5 options</div>', unsafe_allow_html=True)
-            ui.show_fig(charts.hbar([(c.title(), p) for c, p in ranked[:5]]))
+        ui.chart_card("Top 5 options", charts.hbar([(c.title(), p) for c, p in ranked[:5]]), "Top 5 crops by confidence")
 
     ui.section("Your conditions", "How your inputs compare with the range the model was trained on.")
     c, d = st.columns([3, 2], gap="large")
     with c:
-        with st.container(border=True):
-            st.markdown('<div class="as-card-label">Inputs against typical ranges</div>', unsafe_allow_html=True)
-            ui.show_fig(charts.range_profile(range_rows(values)))
+        ui.chart_card("Inputs against typical ranges", charts.range_profile(range_rows(values)),
+                      "Your inputs against typical ranges")
     with d:
         ui.card('<div class="as-card-label">Soil and climate snapshot</div>' + ui.kv_rows(snapshot_rows(values))
                 + '<p class="as-small">Nutrient levels are relative to the typical range in the training data. '
@@ -129,8 +184,11 @@ def render_results(saved):
                 "<p>Treat this as a starting point. Check seed availability, market demand and your local "
                 "planting calendar, and confirm soil values with a lab test when you can.</p>")
 
+    render_feedback(saved, crops)
+
     with st.expander("All crop probabilities"):
-        ui.show_fig(charts.hbar([(c.title(), p) for c, p in ranked]))
+        st.markdown(ui.fig_html(charts.hbar([(c.title(), p) for c, p in ranked]), "All crop probabilities"),
+                    unsafe_allow_html=True)
 
 
 def render_welcome(le):
@@ -211,7 +269,7 @@ def render():
     )
 
     try:
-        model, scaler, le, features = load_artifacts()
+        model, scaler, le, features, version_notes = load_artifacts()
     except Exception as e:
         ui.sidebar_brand("Crop recommendation")
         st.error(
@@ -220,17 +278,21 @@ def render():
         )
         return
 
+    if version_notes:
+            st.warning("Version mismatch. " + version_hint(version_notes))
+
     with st.form("crop_form"):
         soil, climate = st.columns(2, gap="large")
-        c1, c2 = st.columns(2)
         with soil:
             st.markdown("#### Soil")
-            N = c1.number_input("Nitrogen (N)", 0, 200, 60, help="Nitrogen content in soil (mg/kg). Typical range 0 to 179.")
-            P = c2.number_input("Phosphorus (P)", 0, 150, 50, help="Phosphorus content in soil (mg/kg). Typical range 5 to 145.")
-            K = c1.number_input("Potassium (K)", 0, 210, 40, help="Potassium content in soil (mg/kg). Typical range 5 to 205.")
-            ph = c2.number_input("Soil pH", 3.0, 14.0, 6.5, step=0.01, help="Typical range 3.5 to 9.9.")
+            s1, s2 = st.columns(2)
+            N = s1.number_input("Nitrogen (N)", 0, 200, 60, help="Nitrogen content in soil (mg/kg). Typical range 0 to 179.")
+            P = s2.number_input("Phosphorus (P)", 0, 150, 50, help="Phosphorus content in soil (mg/kg). Typical range 5 to 145.")
+            K = s1.number_input("Potassium (K)", 0, 210, 40, help="Potassium content in soil (mg/kg). Typical range 5 to 205.")
+            ph = s2.number_input("Soil pH", 3.0, 14.0, 6.5, step=0.01, help="Typical range 3.5 to 9.9.")
         with climate:
             st.markdown("#### Climate")
+            c1, c2 = st.columns(2)
             temperature = c1.number_input("Temperature (°C)", 0.0, 50.0, 25.0, step=0.1, help="Typical range 8 to 44 °C.")
             humidity = c2.number_input("Humidity (%)", 0.0, 100.0, 50.0, step=0.1, help="Typical range 0 to 100 %.")
             rainfall = c1.number_input("Rainfall (mm)", 20.0, 300.0, 100.0, step=0.5, help="Typical range 20 to 298 mm.")
@@ -239,11 +301,19 @@ def render():
     if submitted:
         values = {"N": N, "P": P, "K": K, "temperature": temperature, "humidity": humidity, "ph": ph, "rainfall": rainfall}
         order = [N, P, K, temperature, humidity, ph, rainfall]
-        st.session_state["crop_result"] = {"res": predict(model, scaler, le, order), "values": values}
+        try:
+            res = predict(model, scaler, le, order)
+            record_id = db.safe(db.log_crop, values, res, type(model).__name__)
+            st.session_state["crop_result"] = {"res": res, "values": values, "record_id": record_id}
+        except Exception as e:
+            st.session_state.pop("crop_result", None)
+            st.error("The model could not make a prediction. " + version_hint(version_notes))
+            with st.expander("Technical details"):
+                st.code(f"{type(e).__name__}: {e}")
 
     saved = st.session_state.get("crop_result")
     if saved:
-        render_results(saved)
+        render_results(saved, [str(c) for c in le.classes_])
     else:
         render_welcome(le)
     render_sidebar(model, le, features, saved)

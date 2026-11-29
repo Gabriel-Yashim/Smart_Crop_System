@@ -1,5 +1,6 @@
 """Leaf disease detection page (CNN exported to ONNX, run with ONNX Runtime)."""
 
+import hashlib
 import json
 
 import numpy as np
@@ -8,6 +9,7 @@ import streamlit as st
 from PIL import Image, ImageOps
 
 import charts
+import db
 import knowledge as kb
 import ui
 
@@ -157,6 +159,46 @@ def render_result(ranked):
         title = "Closest matches" if conf < LOW_CONFIDENCE else "Top 5 matches"
         st.markdown(f'<div class="as-card-label">{title}</div>', unsafe_allow_html=True)
         ui.show_fig(charts.hbar([(pretty(r), p) for r, p in ranked[:5]]))
+
+
+def render_feedback(bundle, ranked, record_id, get_image_bytes):
+    """Optional: confirm or correct the result, and choose whether the photo may be saved for training."""
+    if record_id is None:
+        return
+    done_key = f"disease_fb_done_{record_id}"
+    if st.session_state.get(done_key):
+        ui.card('<div class="as-card-label">Thank you</div><p>Your feedback was saved.</p>')
+        return
+
+    predicted = ranked[0][0]
+    with st.expander("Was this wrong? Help improve the model (optional)"):
+        choice = st.radio(
+            "Was the result right?", ["Skip", "Yes, it was right", "No, it was wrong"],
+            horizontal=True, key=f"disease_fb_choice_{record_id}",
+        )
+        correct = None
+        if choice.startswith("No"):
+            options = [c for c in bundle["classes"] if c != predicted] + [db.NOT_LISTED]
+            correct = st.selectbox(
+                "What is the correct crop and condition?", options, key=f"disease_fb_class_{record_id}",
+                format_func=lambda c: "Something else, not in this list" if c == db.NOT_LISTED else pretty(c),
+            )
+        share = st.checkbox(
+            "Also save my photo so it can be used to train the model",
+            key=f"disease_fb_photo_{record_id}",
+            help="Only the leaf photo is saved, shrunk in size, with no name or personal details.",
+        )
+        if st.button("Send feedback", key=f"disease_fb_send_{record_id}"):
+            if choice == "Skip":
+                st.info("Choose an answer first, or carry on without giving feedback.")
+            else:
+                status = "confirmed" if choice.startswith("Yes") else "corrected"
+                image_bytes = get_image_bytes() if share else None
+                if db.safe(db.save_disease_feedback, record_id, status, correct, image_bytes):
+                    st.session_state[done_key] = True
+                    st.rerun()
+                else:
+                    st.error("Your feedback could not be saved right now. Please try again later.")
 
 
 def render_guide(bundle, ranked):
@@ -372,6 +414,7 @@ def render():
             file = st.file_uploader("Leaf photo", type=["jpg", "jpeg", "png", "webp"], label_visibility="collapsed")
         else:
             file = st.camera_input("Take a photo of the leaf", label_visibility="collapsed")
+        st.markdown(f'<p class="as-small">{ui.esc(db.NOTICE_DISEASE)}</p>', unsafe_allow_html=True)
         if file is not None:
             try:
                 img = Image.open(file)
@@ -394,13 +437,22 @@ def render():
                 ])
             )
 
+    record_id = None
     if img is not None:
         with st.spinner("Analyzing the leaf"):
             ranked = analyze(bundle, img)
+        # Save one record per distinct photo, even though Streamlit reruns this page on every click.
+        sha = hashlib.sha256(file.getvalue()).hexdigest()
+        logged = st.session_state.setdefault("disease_logged", {})
+        if logged.get(sha) is None:
+            tag = bundle["metrics"].get("run_dir") or bundle["metrics"].get("model", "")
+            logged[sha] = db.safe(db.log_disease, ranked, sha, tag)
+        record_id = logged[sha]
 
     with right:
         if ranked:
             render_result(ranked)
+            render_feedback(bundle, ranked, record_id, file.getvalue)
         else:
             n_conditions = len(bundle["classes"])
             n_crops = len({split_label(c)[0] for c in bundle["classes"]})
